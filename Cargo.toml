@@ -1,0 +1,33 @@
+# Factory-owned file: agents must not edit it. Dependencies are added by the factory (`cargo add`).
+[package]
+name = "trysac-pyo3-minhash-accel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Speeds up MinHash signatures, LSH candidate search and SimHash for near-dup-detector with a Rust extension for Python and the same API"
+license = "MIT"
+repository = "https://github.com/Trysac/u514-pyo3-minhash-accel"
+readme = "README.md"
+# The gate tooling and the factory's files are not part of the published crate.
+exclude = ["scripts/", ".github/", ".semgrep/", "fabrica.json", "docs-manifest.json"]
+
+[lib]
+name = "pyo3_minhash_accel"
+path = "src/lib.rs"
+
+[features]
+# CI-only conformance tier: tests behind `#![cfg(feature = "conformance")]` run only when FABRICA_CI=1.
+conformance = []
+
+[dependencies]
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+# missing_docs is set in src/lib.rs: here it would also apply to every test crate under tests/.
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
