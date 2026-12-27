@@ -83,11 +83,11 @@ impl DisjointSets {
 type Docs = [(String, BTreeSet<String>)];
 
 /// Number of `(bands, rows)` whose LSH threshold is the largest one not above `threshold`.
+///
+/// # Panics
+///
+/// Panics if `num_perm` does not fit in `u32` (the caller bounds it to 65536).
 #[must_use]
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "num_perm is at most 65536, exact in f64"
-)]
 pub fn choose_banding(num_perm: usize, threshold: f64) -> (usize, usize) {
     let mut best: Option<(f64, usize, usize)> = None;
     for rows in 1..=num_perm {
@@ -95,7 +95,10 @@ pub fn choose_banding(num_perm: usize, threshold: f64) -> (usize, usize) {
             continue;
         }
         let bands = num_perm / rows;
-        let estimate = (1.0 / bands as f64).powf(1.0 / rows as f64);
+        // num_perm is at most 65536, so both counts fit in u32 and convert to f64 exactly.
+        let bands_f = f64::from(u32::try_from(bands).expect("num_perm fits in u32"));
+        let rows_f = f64::from(u32::try_from(rows).expect("num_perm fits in u32"));
+        let estimate = (1.0 / bands_f).powf(1.0 / rows_f);
         if estimate <= threshold && best.is_none_or(|(b, _, _)| estimate > b) {
             best = Some((estimate, bands, rows));
         }
