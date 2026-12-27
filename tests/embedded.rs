@@ -46,6 +46,7 @@ def code(call):
 assert code(lambda: m.MinHasher(0, 1)) == 'invalid_argument'
 assert code(lambda: m.MinHasher(65537, 1)) == 'invalid_argument'
 assert code(lambda: m.find_duplicates(pairs)) == 'invalid_argument'
+assert code(lambda: m.find_duplicates({str(i): f'doc{i} alpha{i} beta{i}' for i in range(100001)})) == 'input_too_large'
 assert code(lambda: m.MinHasher.similarity((), ())) == 'invalid_argument'
 assert code(lambda: m.simhash('abc')) == 'invalid_argument'
 assert code(lambda: m.shingles('x', k=0)) == 'invalid_argument'

@@ -15,6 +15,7 @@ use crate::simhash::simhash;
 
 const MESSAGE_CHARS: usize = 200;
 const DEFAULT_MAX_CHARS: usize = 1_000_000;
+const MAX_DOCUMENTS: usize = 100_000;
 const MAX_ID_CHARS: usize = 1024;
 
 /// Error raised by the library. `code` is the stable machine-readable error code.
@@ -384,6 +385,11 @@ pub fn find_duplicates_py(
     let max_hamming: u32 = or_default(max_hamming, "max_hamming", 3)?;
     if !docs.hasattr("items")? {
         return invalid("docs must be a mapping of id to text");
+    }
+    if docs.len()? > MAX_DOCUMENTS {
+        return py_err(Err(CoreError::too_large(&format!(
+            "more than {MAX_DOCUMENTS} documents"
+        ))));
     }
     let mut prepared: Vec<(String, BTreeSet<String>)> = Vec::new();
     for pair in docs.call_method0("items")?.try_iter()? {
