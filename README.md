@@ -60,7 +60,7 @@ Put the copied file on `PYTHONPATH` or next to your code, then `import pyo3_minh
 Error codes: `invalid_argument`, `duplicate_id`, `index_full`, `input_too_large`.
 
 - More than 65536 permutations: `invalid_argument`. Zero permutations, a seed outside `-2**63 .. 2**64 - 1`, `bands * rows != num_perm`, a wrong signature length or `max_entries` above 10000000: `invalid_argument`.
-- More than 10000000 items or tokens in one call: `input_too_large`. Text above 1000000 characters (the default `max_chars`, checked per document) and ids above 1024 characters: `input_too_large`.
+- More than 10000000 items or tokens in one call, or more than 100000 documents in `find_duplicates`: `input_too_large`. Text above 1000000 characters (the default `max_chars`, checked per document) and ids above 1024 characters: `input_too_large`.
 - A repeated id: `duplicate_id`. An index with `max_entries` entries: `index_full`.
 - `find_duplicates` takes a mapping of id to text. `minhash` uses 128 permutations in 32 bands of 4 rows and verifies candidates with `threshold`; `simhash` compares fingerprints pairwise (quadratic) with `max_hamming`.
 
