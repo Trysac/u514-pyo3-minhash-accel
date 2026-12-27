@@ -6,6 +6,7 @@ use crate::DedupError;
 use crate::minhash::{MAX_ITEMS, MAX_PERM};
 
 const MAX_ID_BYTES: usize = 4096;
+const MAX_ID_CHARS: usize = 1024;
 
 type Bucket = HashMap<Vec<u64>, BTreeSet<String>>;
 
@@ -72,6 +73,12 @@ impl LshIndex {
     /// `duplicate_id`, `index_full`, `input_too_large` (id above 4096 bytes) or
     /// `invalid_argument` (wrong signature length).
     pub fn add(&mut self, id: &str, signature: Vec<u64>) -> Result<(), DedupError> {
+        if id.is_empty() {
+            return Err(DedupError::invalid("id must be a non-empty str"));
+        }
+        if id.chars().count() > MAX_ID_CHARS {
+            return Err(DedupError::too_large("document id exceeds 1024 characters"));
+        }
         if id.len() > MAX_ID_BYTES {
             return Err(DedupError::too_large("id exceeds 4096 bytes"));
         }
@@ -90,6 +97,15 @@ impl LshIndex {
         }
         self.signatures.insert(id.to_string(), signature);
         Ok(())
+    }
+
+    /// Alias of [`LshIndex::query`] with the Python name `candidates`.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_argument` for a wrong signature length.
+    pub fn candidates(&self, signature: &[u64]) -> Result<BTreeSet<String>, DedupError> {
+        self.query(signature)
     }
 
     /// Ids that share at least one band with `signature`.

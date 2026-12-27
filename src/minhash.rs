@@ -79,7 +79,7 @@ impl MinHasher {
             return Err(DedupError::invalid("num_perm must be at least 1"));
         }
         if num_perm > MAX_PERM {
-            return Err(DedupError::too_large("num_perm exceeds 65536"));
+            return Err(DedupError::invalid("num_perm exceeds 65536"));
         }
         if !(MIN_SEED..=MAX_SEED).contains(&seed) {
             return Err(DedupError::invalid("seed must be in -2**63 ..= 2**64 - 1"));

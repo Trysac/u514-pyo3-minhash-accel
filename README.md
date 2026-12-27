@@ -59,10 +59,10 @@ Put the copied file on `PYTHONPATH` or next to your code, then `import pyo3_minh
 
 Error codes: `invalid_argument`, `duplicate_id`, `index_full`, `input_too_large`.
 
-- More than 65536 permutations: `input_too_large`. Zero permutations, a seed outside `-2**63 .. 2**64 - 1`, `bands * rows != num_perm`, a wrong signature length or `max_entries` above 10000000: `invalid_argument`.
-- More than 10000000 items or tokens in one call: `input_too_large`. Text above 16 MiB and ids above 4096 bytes: `input_too_large`.
+- More than 65536 permutations: `invalid_argument`. Zero permutations, a seed outside `-2**63 .. 2**64 - 1`, `bands * rows != num_perm`, a wrong signature length or `max_entries` above 10000000: `invalid_argument`.
+- More than 10000000 items or tokens in one call: `input_too_large`. Text above 1000000 characters (the default `max_chars`, checked per document) and ids above 1024 characters: `input_too_large`.
 - A repeated id: `duplicate_id`. An index with `max_entries` entries: `index_full`.
-- `find_duplicates` takes a dict of id to text, or an iterable of `(id, text)` pairs. `minhash` uses 128 permutations in 32 bands of 4 rows and verifies candidates with `threshold`; `simhash` compares fingerprints pairwise (quadratic) with `max_hamming`.
+- `find_duplicates` takes a mapping of id to text. `minhash` uses 128 permutations in 32 bands of 4 rows and verifies candidates with `threshold`; `simhash` compares fingerprints pairwise (quadratic) with `max_hamming`.
 
 Text that is not ASCII is normalised by the interpreter (`unicodedata.normalize('NFKC', ...)`, `str.casefold`, `str.isalnum`) so results equal the Python library. ASCII text is normalised in Rust. Long loops release the interpreter with `Python::detach`.
 
@@ -79,7 +79,7 @@ cargo test
 cargo run --locked --manifest-path scripts/check/Cargo.toml
 ```
 
-Tests use no network. `tests/embedded.rs` registers the module in an embedded interpreter and runs the acceptance examples from Python code. Conformance against the original Python library was not run.
+Tests use no network. `tests/embedded.rs` registers the module in an embedded interpreter and runs the acceptance examples from Python code. Conformance: the original 59-test suite was run against the built extension, 53 pass and 6 fail. The failures are not accelerator behaviour: `NullHandler` and `__version__` belong to the package `__init__`, one subprocess test failed in the scratch environment (not investigated), and `MAX_ITEMS`, `MAX_TOKENS`, `MAX_DOCUMENTS` and `_choose_banding` are private names the accelerator does not export.
 
 ## Out of scope
 

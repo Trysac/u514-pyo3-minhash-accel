@@ -8,13 +8,12 @@ use crate::minhash::{MAX_ITEMS, MinHasher};
 use crate::simhash::{hamming, simhash};
 
 const NUM_PERM: usize = 128;
-const BANDS: usize = 32;
-const ROWS: usize = 4;
+const SIMHASH_BITS: u32 = 64;
 
 /// How documents are compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
-    /// 128-permutation `MinHash`, 32 bands of 4 rows, verified with the threshold.
+    /// 128-permutation `MinHash`, banded LSH candidates verified with the threshold.
     MinHash,
     /// 64-bit `SimHash` compared pairwise (quadratic) with a Hamming distance.
     SimHash,
@@ -38,20 +37,26 @@ impl Method {
 }
 
 /// A group of at least two documents that are near duplicates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DuplicateCluster {
     /// Sorted ids of the members.
     pub ids: Vec<String>,
+    /// The smallest id of the cluster.
+    pub representative: String,
+    /// The smallest verified edge similarity inside the cluster.
+    pub min_similarity: f64,
 }
 
 struct DisjointSets {
     parent: Vec<usize>,
+    weakest: Vec<f64>,
 }
 
 impl DisjointSets {
     fn new(n: usize) -> Self {
         Self {
             parent: (0..n).collect(),
+            weakest: vec![f64::INFINITY; n],
         }
     }
 
@@ -63,15 +68,40 @@ impl DisjointSets {
         x
     }
 
-    fn union(&mut self, a: usize, b: usize) {
+    /// Links two documents verified with `similarity`, tracking the weakest edge per cluster.
+    fn link(&mut self, a: usize, b: usize, similarity: f64) {
         let (ra, rb) = (self.find(a), self.find(b));
-        if ra != rb {
-            self.parent[rb] = ra;
+        if ra == rb {
+            self.weakest[ra] = self.weakest[ra].min(similarity);
+            return;
         }
+        self.parent[rb] = ra;
+        self.weakest[ra] = self.weakest[ra].min(self.weakest[rb]).min(similarity);
     }
 }
 
 type Docs = [(String, BTreeSet<String>)];
+
+/// Number of `(bands, rows)` whose LSH threshold is the largest one not above `threshold`.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "num_perm is at most 65536, exact in f64"
+)]
+pub fn choose_banding(num_perm: usize, threshold: f64) -> (usize, usize) {
+    let mut best: Option<(f64, usize, usize)> = None;
+    for rows in 1..=num_perm {
+        if !num_perm.is_multiple_of(rows) {
+            continue;
+        }
+        let bands = num_perm / rows;
+        let estimate = (1.0 / bands as f64).powf(1.0 / rows as f64);
+        if estimate <= threshold && best.is_none_or(|(b, _, _)| estimate > b) {
+            best = Some((estimate, bands, rows));
+        }
+    }
+    best.map_or((num_perm, 1), |(_, bands, rows)| (bands, rows))
+}
 
 fn link_minhash(
     docs: &Docs,
@@ -80,7 +110,8 @@ fn link_minhash(
     sets: &mut DisjointSets,
 ) -> Result<(), DedupError> {
     let hasher = MinHasher::new(NUM_PERM, seed)?;
-    let mut index = LshIndex::new(NUM_PERM, BANDS, ROWS, docs.len().max(1))?;
+    let (bands, rows) = choose_banding(NUM_PERM, threshold);
+    let mut index = LshIndex::new(NUM_PERM, bands, rows, docs.len().max(1))?;
     let mut position: HashMap<&str, usize> = HashMap::new();
     let mut signatures: Vec<Vec<u64>> = Vec::with_capacity(docs.len());
     for (i, (id, shingle_set)) in docs.iter().enumerate() {
@@ -91,8 +122,9 @@ fn link_minhash(
         let signature = hasher.signature(shingle_set)?;
         for candidate in index.query(&signature)? {
             let j = position[candidate.as_str()];
-            if MinHasher::similarity(&signature, &signatures[j])? >= threshold {
-                sets.union(i, j);
+            let similarity = MinHasher::similarity(&signature, &signatures[j])?;
+            if similarity >= threshold {
+                sets.link(i, j, similarity);
             }
         }
         index.add(id, signature.clone())?;
@@ -106,13 +138,14 @@ fn link_simhash(docs: &Docs, max_hamming: u32, sets: &mut DisjointSets) -> Resul
     let mut prints: Vec<(usize, u64)> = Vec::new();
     for (i, (_, shingle_set)) in docs.iter().enumerate() {
         if !shingle_set.is_empty() {
-            prints.push((i, simhash(shingle_set, 64)?));
+            prints.push((i, simhash(shingle_set, SIMHASH_BITS)?));
         }
     }
     for (x, (i, hi)) in prints.iter().enumerate() {
         for (j, hj) in &prints[x + 1..] {
-            if hamming(*hi, *hj) <= max_hamming {
-                sets.union(*i, *j);
+            let distance = hamming(*hi, *hj);
+            if distance <= max_hamming {
+                sets.link(*i, *j, 1.0 - f64::from(distance) / f64::from(SIMHASH_BITS));
             }
         }
     }
@@ -124,7 +157,7 @@ fn link_simhash(docs: &Docs, max_hamming: u32, sets: &mut DisjointSets) -> Resul
 ///
 /// # Errors
 ///
-/// `invalid_argument` for a threshold outside `0..=1`, `max_hamming` above 64 or repeated ids
+/// `invalid_argument` for a threshold outside `(0, 1]`, `max_hamming` above 63 or repeated ids
 /// (`duplicate_id`); `input_too_large` for more than 10 million documents.
 pub fn find_duplicates(
     docs: &Docs,
@@ -133,11 +166,11 @@ pub fn find_duplicates(
     seed: i128,
     max_hamming: u32,
 ) -> Result<Vec<DuplicateCluster>, DedupError> {
-    if !(0.0..=1.0).contains(&threshold) {
-        return Err(DedupError::invalid("threshold must be between 0 and 1"));
+    if !(threshold > 0.0 && threshold <= 1.0) {
+        return Err(DedupError::invalid("threshold must be in (0, 1]"));
     }
-    if max_hamming > 64 {
-        return Err(DedupError::invalid("max_hamming must be at most 64"));
+    if max_hamming >= SIMHASH_BITS {
+        return Err(DedupError::invalid("max_hamming must be between 0 and 63"));
     }
     if docs.len() > MAX_ITEMS {
         return Err(DedupError::too_large("more than 10000000 documents"));
@@ -157,14 +190,19 @@ pub fn find_duplicates(
     for (i, (id, _)) in docs.iter().enumerate() {
         groups.entry(sets.find(i)).or_default().push(id.clone());
     }
-    let mut clusters: Vec<DuplicateCluster> = groups
-        .into_values()
-        .filter(|group| group.len() > 1)
-        .map(|mut ids| {
-            ids.sort();
-            DuplicateCluster { ids }
-        })
-        .collect();
+    let mut clusters: Vec<DuplicateCluster> = Vec::new();
+    for (root, mut ids) in groups {
+        if ids.len() < 2 {
+            continue;
+        }
+        ids.sort();
+        let min_similarity = sets.weakest[root];
+        clusters.push(DuplicateCluster {
+            representative: ids[0].clone(),
+            ids,
+            min_similarity,
+        });
+    }
     clusters.sort_by(|a, b| a.ids.cmp(&b.ids));
     Ok(clusters)
 }

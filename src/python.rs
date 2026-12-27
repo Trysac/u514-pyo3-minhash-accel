@@ -2,10 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use pyo3::create_exception;
-use pyo3::exceptions::PyException;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyBool, PyString, PyTuple};
 
 use crate::DedupError as CoreError;
 use crate::dedup::{self, Method};
@@ -14,19 +13,50 @@ use crate::minhash::{MAX_ITEMS, MinHasher};
 use crate::shingles::{self, Unit};
 use crate::simhash::simhash;
 
-create_exception!(
-    pyo3_minhash_accel,
-    DedupError,
-    PyException,
-    "Error raised by the library; the `code` attribute is machine readable."
-);
+const MESSAGE_CHARS: usize = 200;
+const DEFAULT_MAX_CHARS: usize = 1_000_000;
+const MAX_ID_CHARS: usize = 1024;
+
+/// Error raised by the library. `code` is the stable machine-readable error code.
+#[pyclass(extends = PyValueError, name = "DedupError", module = "pyo3_minhash_accel", frozen)]
+pub struct PyDedupError {
+    #[pyo3(get)]
+    code: String,
+    message: String,
+}
+
+#[pymethods]
+impl PyDedupError {
+    #[new]
+    fn new(code: String, message: &str) -> Self {
+        Self {
+            code,
+            message: message.chars().take(MESSAGE_CHARS).collect(),
+        }
+    }
+
+    fn __str__(&self) -> &str {
+        &self.message
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> (Bound<'py, PyAny>, (String, String)) {
+        let this = slf.get();
+        (
+            slf.get_type().into_any(),
+            (this.code.clone(), this.message.clone()),
+        )
+    }
+}
 
 fn to_py(err: &CoreError) -> PyErr {
     Python::attach(|py| {
-        let exc = PyErr::new::<DedupError, _>(err.to_string());
-        // The stable code travels as an attribute of the exception instance.
-        let _ = exc.value(py).setattr("code", err.code());
-        exc
+        let built = py
+            .get_type::<PyDedupError>()
+            .call1((err.code(), err.to_string()));
+        match built {
+            Ok(instance) => PyErr::from_value(instance),
+            Err(e) => e,
+        }
     })
 }
 
@@ -34,20 +64,85 @@ fn py_err<T>(result: Result<T, CoreError>) -> PyResult<T> {
     result.map_err(|e| to_py(&e))
 }
 
+fn invalid<T>(message: &str) -> PyResult<T> {
+    py_err(Err(CoreError::invalid(message)))
+}
+
+/// Extracts an integer argument; `bool` and out-of-range or non-integer values are `invalid_argument`.
+fn int_arg<'py, T>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<T>
+where
+    T: for<'a> FromPyObject<'a, 'py>,
+{
+    if obj.is_instance_of::<PyBool>() {
+        return invalid(&format!("{name} must be an int"));
+    }
+    match obj.extract::<T>() {
+        Ok(value) => Ok(value),
+        Err(_) => invalid(&format!("{name} must be an int in range")),
+    }
+}
+
+/// Uses `default` when the optional argument is absent.
+fn or_default<'py, T>(obj: Option<&Bound<'py, PyAny>>, name: &str, default: T) -> PyResult<T>
+where
+    T: for<'a> FromPyObject<'a, 'py>,
+{
+    match obj {
+        Some(obj) => int_arg(obj, name),
+        None => Ok(default),
+    }
+}
+
+/// Extracts a float argument; `bool`, strings and other non-numbers are `invalid_argument`.
+fn float_arg(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
+    if obj.is_instance_of::<PyBool>() || obj.is_instance_of::<PyString>() {
+        return invalid(&format!("{name} must be a number"));
+    }
+    match obj.extract::<f64>() {
+        Ok(value) => Ok(value),
+        Err(_) => invalid(&format!("{name} must be a number")),
+    }
+}
+
 fn strings_from(items: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
     if items.is_instance_of::<PyString>() {
-        return py_err(Err(CoreError::invalid(
-            "expected an iterable of str, not a single str",
-        )));
+        return invalid("expected an iterable of str, not a single str");
     }
     let mut out = Vec::new();
     for item in items.try_iter()? {
         if out.len() >= MAX_ITEMS {
             return py_err(Err(CoreError::too_large("more than 10000000 items")));
         }
-        out.push(item?.extract::<String>()?);
+        match item?.extract::<String>() {
+            Ok(text) => out.push(text),
+            Err(_) => return invalid("every item must be a str"),
+        }
     }
     Ok(out)
+}
+
+fn ints_from(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    let Ok(values) = obj.extract::<Vec<u64>>() else {
+        return invalid("signature must be a sequence of unsigned 64-bit ints");
+    };
+    // `Vec<u64>` extraction accepts `bool` (a subclass of int); signatures must not.
+    for item in obj.try_iter()? {
+        if item?.is_instance_of::<PyBool>() {
+            return invalid("signature must be a sequence of unsigned 64-bit ints");
+        }
+    }
+    Ok(values)
+}
+
+fn id_from(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    match obj.extract::<String>() {
+        Ok(id) if id.is_empty() => invalid("id must be a non-empty str"),
+        Ok(id) if id.chars().count() > MAX_ID_CHARS => py_err(Err(CoreError::too_large(
+            "document id exceeds 1024 characters",
+        ))),
+        Ok(id) => Ok(id),
+        Err(_) => invalid("id must be a str"),
+    }
 }
 
 fn shingle_set(py: Python<'_>, text: &str, k: usize, unit: Unit) -> PyResult<BTreeSet<String>> {
@@ -84,8 +179,10 @@ pub struct PyMinHasher {
 #[pymethods]
 impl PyMinHasher {
     #[new]
-    #[pyo3(signature = (num_perm=128, seed=1))]
-    fn new(num_perm: usize, seed: i128) -> PyResult<Self> {
+    #[pyo3(signature = (num_perm=None, seed=None))]
+    fn new(num_perm: Option<&Bound<'_, PyAny>>, seed: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let num_perm: usize = or_default(num_perm, "num_perm", 128)?;
+        let seed: i128 = or_default(seed, "seed", 1)?;
         Ok(Self {
             inner: py_err(MinHasher::new(num_perm, seed))?,
         })
@@ -113,8 +210,8 @@ impl PyMinHasher {
 
     #[staticmethod]
     fn similarity(first: &Bound<'_, PyAny>, second: &Bound<'_, PyAny>) -> PyResult<f64> {
-        let first: Vec<u64> = first.extract()?;
-        let second: Vec<u64> = second.extract()?;
+        let first = ints_from(first)?;
+        let second = ints_from(second)?;
         py_err(MinHasher::similarity(&first, &second))
     }
 }
@@ -135,13 +232,20 @@ impl PyLshIndex {
         })
     }
 
-    fn add(&mut self, id: &str, signature: Vec<u64>) -> PyResult<()> {
-        py_err(self.inner.add(id, signature))
+    fn add(&mut self, id: &Bound<'_, PyAny>, signature: &Bound<'_, PyAny>) -> PyResult<()> {
+        let id = id_from(id)?;
+        let signature = ints_from(signature)?;
+        py_err(self.inner.add(&id, signature))
     }
 
     fn query(&self, signature: &Bound<'_, PyAny>) -> PyResult<BTreeSet<String>> {
-        let signature: Vec<u64> = signature.extract()?;
+        let signature = ints_from(signature)?;
         py_err(self.inner.query(&signature))
+    }
+
+    fn candidates(&self, signature: &Bound<'_, PyAny>) -> PyResult<BTreeSet<String>> {
+        let signature = ints_from(signature)?;
+        py_err(self.inner.candidates(&signature))
     }
 
     fn remove(&mut self, id: &str) -> bool {
@@ -158,16 +262,45 @@ impl PyLshIndex {
 }
 
 /// Python `DuplicateCluster`.
-#[pyclass(name = "DuplicateCluster", frozen, eq, get_all)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[pyclass(name = "DuplicateCluster", frozen, eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PyDuplicateCluster {
     ids: Vec<String>,
+    representative: String,
+    min_similarity: f64,
 }
 
 #[pymethods]
 impl PyDuplicateCluster {
+    #[new]
+    fn new(ids: Vec<String>, representative: String, min_similarity: f64) -> Self {
+        Self {
+            ids,
+            representative,
+            min_similarity,
+        }
+    }
+
+    #[getter]
+    fn ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, &self.ids)
+    }
+
+    #[getter]
+    fn representative(&self) -> &str {
+        &self.representative
+    }
+
+    #[getter]
+    fn min_similarity(&self) -> f64 {
+        self.min_similarity
+    }
+
     fn __repr__(&self) -> String {
-        format!("DuplicateCluster(ids={:?})", self.ids)
+        format!(
+            "DuplicateCluster(ids={:?}, representative={:?}, min_similarity={})",
+            self.ids, self.representative, self.min_similarity
+        )
     }
 }
 
@@ -177,9 +310,14 @@ impl PyDuplicateCluster {
 ///
 /// Raises `DedupError` for invalid arguments.
 #[pyfunction]
-#[pyo3(name = "simhash", signature = (tokens, bits=64))]
-pub fn simhash_py(py: Python<'_>, tokens: &Bound<'_, PyAny>, bits: u32) -> PyResult<u64> {
+#[pyo3(name = "simhash", signature = (tokens, bits=None))]
+pub fn simhash_py(
+    py: Python<'_>,
+    tokens: &Bound<'_, PyAny>,
+    bits: Option<&Bound<'_, PyAny>>,
+) -> PyResult<u64> {
     let tokens = strings_from(tokens)?;
+    let bits: u32 = or_default(bits, "bits", 64)?;
     py_err(py.detach(|| simhash(&tokens, bits)))
 }
 
@@ -189,10 +327,29 @@ pub fn simhash_py(py: Python<'_>, tokens: &Bound<'_, PyAny>, bits: u32) -> PyRes
 ///
 /// Raises `DedupError` for invalid arguments.
 #[pyfunction]
-#[pyo3(name = "shingles", signature = (text, k=5, unit="word"))]
-pub fn shingles_py(py: Python<'_>, text: &str, k: usize, unit: &str) -> PyResult<BTreeSet<String>> {
+#[pyo3(name = "shingles", signature = (text, k=None, unit="word", max_chars=None))]
+pub fn shingles_py(
+    py: Python<'_>,
+    text: &Bound<'_, PyAny>,
+    k: Option<&Bound<'_, PyAny>>,
+    unit: &str,
+    max_chars: Option<&Bound<'_, PyAny>>,
+) -> PyResult<BTreeSet<String>> {
+    let Ok(text) = text.extract::<String>() else {
+        return invalid("text must be a str");
+    };
+    let k: usize = or_default(k, "k", 5)?;
+    let max_chars: usize = or_default(max_chars, "max_chars", DEFAULT_MAX_CHARS)?;
+    if max_chars == 0 {
+        return invalid("max_chars must be at least 1");
+    }
+    if text.chars().count() > max_chars {
+        return py_err(Err(CoreError::too_large(&format!(
+            "text exceeds {max_chars} characters"
+        ))));
+    }
     let unit = py_err(Unit::parse(unit))?;
-    shingle_set(py, text, k, unit)
+    shingle_set(py, &text, k, unit)
 }
 
 /// Python `find_duplicates`.
@@ -203,36 +360,71 @@ pub fn shingles_py(py: Python<'_>, text: &str, k: usize, unit: &str) -> PyResult
 #[pyfunction]
 #[pyo3(
     name = "find_duplicates",
-    signature = (docs, threshold=0.8, method="minhash", k=5, seed=1, max_hamming=3)
+    signature = (docs, threshold=None, method="minhash", k=None, seed=None, max_hamming=None)
 )]
 pub fn find_duplicates_py(
     py: Python<'_>,
     docs: &Bound<'_, PyAny>,
-    threshold: f64,
+    threshold: Option<&Bound<'_, PyAny>>,
     method: &str,
-    k: usize,
-    seed: i128,
-    max_hamming: u32,
+    k: Option<&Bound<'_, PyAny>>,
+    seed: Option<&Bound<'_, PyAny>>,
+    max_hamming: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<PyDuplicateCluster>> {
-    let method = py_err(Method::parse(method))?;
-    let pairs = if docs.hasattr("items")? {
-        docs.call_method0("items")?
-    } else {
-        docs.clone()
+    let threshold = match threshold {
+        Some(t) => float_arg(t, "threshold")?,
+        None => 0.8,
     };
+    let method = py_err(Method::parse(method))?;
+    let k: usize = or_default(k, "k", 5)?;
+    if k == 0 {
+        return invalid("k must be at least 1");
+    }
+    let seed: i128 = or_default(seed, "seed", 1)?;
+    let max_hamming: u32 = or_default(max_hamming, "max_hamming", 3)?;
+    if !docs.hasattr("items")? {
+        return invalid("docs must be a mapping of id to text");
+    }
     let mut prepared: Vec<(String, BTreeSet<String>)> = Vec::new();
-    for pair in pairs.try_iter()? {
+    for pair in docs.call_method0("items")?.try_iter()? {
         if prepared.len() >= MAX_ITEMS {
             return py_err(Err(CoreError::too_large("more than 10000000 documents")));
         }
-        let (id, text): (String, String) = pair?.extract()?;
+        let (id, text): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair?.extract()?;
+        let id = id_from(&id)?;
+        let Ok(text) = text.extract::<String>() else {
+            return invalid("every document must be a string");
+        };
+        if text.chars().count() > DEFAULT_MAX_CHARS {
+            return py_err(Err(CoreError::too_large(
+                "document exceeds 1000000 characters",
+            )));
+        }
         prepared.push((id, shingle_set(py, &text, k, Unit::Word)?));
     }
+    let document_count = prepared.len();
     let clusters =
         py.detach(|| dedup::find_duplicates(&prepared, method, threshold, seed, max_hamming));
-    Ok(py_err(clusters)?
+    let clusters = py_err(clusters)?;
+    // Same logger and message as the pure Python library; never logs document text.
+    let logger = py
+        .import("logging")?
+        .call_method1("getLogger", ("near_dup_detector.dedup",))?;
+    logger.call_method1(
+        "debug",
+        (
+            "find_duplicates: %d documents, %d clusters",
+            document_count,
+            clusters.len(),
+        ),
+    )?;
+    Ok(clusters
         .into_iter()
-        .map(|c| PyDuplicateCluster { ids: c.ids })
+        .map(|c| PyDuplicateCluster {
+            ids: c.ids,
+            representative: c.representative,
+            min_similarity: c.min_similarity,
+        })
         .collect())
 }
 
@@ -248,6 +440,7 @@ pub mod pyo3_minhash_accel {
 
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
-        module.add("DedupError", module.py().get_type::<super::DedupError>())
+        module.add("__version__", "0.1.0")?;
+        module.add("DedupError", module.py().get_type::<super::PyDedupError>())
     }
 }

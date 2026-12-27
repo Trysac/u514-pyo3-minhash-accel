@@ -112,7 +112,7 @@ fn seed_and_permutation_limits() {
     assert_eq!(MinHasher::new(0, 1).unwrap_err().code(), "invalid_argument");
     assert_eq!(
         MinHasher::new(65_537, 1).unwrap_err().code(),
-        "input_too_large"
+        "invalid_argument"
     );
 }
 

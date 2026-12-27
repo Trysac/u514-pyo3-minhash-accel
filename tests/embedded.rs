@@ -32,10 +32,10 @@ text = 'the quick brown fox jumps over the lazy dog'
 docs = {'b': text, 'a': text, 'c': 'completely different words here'}
 for method in ('minhash', 'simhash'):
     found = m.find_duplicates(docs, threshold=0.8, method=method, k=2, seed=1, max_hamming=3)
-    assert len(found) == 1 and found[0].ids == ['a', 'b']
+    assert len(found) == 1 and found[0].ids == ('a', 'b')
     assert 'DuplicateCluster' in repr(found[0])
 pairs = [('x', text), ('y', text)]
-assert m.find_duplicates(pairs)[0].ids == ['x', 'y']
+assert m.find_duplicates(dict(pairs))[0].ids == ('x', 'y')
 
 def code(call):
     try:
@@ -44,7 +44,8 @@ def code(call):
         return err.code
 
 assert code(lambda: m.MinHasher(0, 1)) == 'invalid_argument'
-assert code(lambda: m.MinHasher(65537, 1)) == 'input_too_large'
+assert code(lambda: m.MinHasher(65537, 1)) == 'invalid_argument'
+assert code(lambda: m.find_duplicates(pairs)) == 'invalid_argument'
 assert code(lambda: m.MinHasher.similarity((), ())) == 'invalid_argument'
 assert code(lambda: m.simhash('abc')) == 'invalid_argument'
 assert code(lambda: m.shingles('x', k=0)) == 'invalid_argument'
