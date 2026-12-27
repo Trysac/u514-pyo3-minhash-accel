@@ -9,4 +9,5 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Rust extension for Python with `MinHasher`, `LSHIndex`, `simhash`, `shingles` and `find_duplicates`, producing the same signatures as near-dup-detector.
 - Initial project structure from the factory utility template.

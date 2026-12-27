@@ -1,31 +1,21 @@
 # Architecture
 
-## Purpose
+`pyo3-minhash-accel` is a Rust library with a thin Python binding.
 
-`trysac-pyo3-minhash-accel` is a small, dependency-free Rust library: Speeds up MinHash signatures, LSH candidate search and SimHash for near-dup-detector with a Rust extension for Python and the same API
+| Module | Role |
+|---|---|
+| `error` | `DedupError`, one enum with stable `code()` values; messages are clipped. |
+| `minhash` | BLAKE2b item hash, coefficients from `{seed}:{i}`, `mod_p` and `MinHasher`. |
+| `simhash` | Majority-vote fingerprint over the low `bits` bits of the item hash. |
+| `shingles` | ASCII tokenizer, injectable tokenizer for already normalised text, windows. |
+| `lsh` | Banded index with a `max_entries` cap. |
+| `dedup` | Union-find clustering over LSH candidates (MinHash) or pairwise SimHash. |
+| `python` | pyo3 bindings: type and error conversion only; `DedupError` gets a `code` attribute. |
 
-## Shape
+All core functions are pure and free of Python types. Arithmetic uses `u128` products reduced modulo
+`2**61 - 1`; `mod_p` folds the Mersenne prime and is tested against the `%` operator.
 
-```text
-caller code --> crate pyo3_minhash_accel (src/lib.rs)
-                    |
-                    +-- pure functions, no I/O, no global mutable state
-                    +-- private modules under src/ (optional)
-```
+Non-ASCII normalisation is delegated to the interpreter (`unicodedata`, `str.casefold`, `str.isalnum`)
+through `shingles::tokenize_with`, so the core never reimplements Unicode tables.
 
-- **Public API**: every `pub` item reachable from `src/lib.rs`. Private modules and `pub(crate)` items
-  may change without a major version.
-- **Errors**: invalid input returns `Err` with the crate's `Error` enum (`#[non_exhaustive]`, so new
-  variants are not breaking). The library never panics on input, prints or exits.
-- **Side effects**: none. If a feature needs I/O, accept a trait (`std::io::Read` or a small custom
-  one) instead of opening resources, and record the choice in an ADR.
-- **Safety**: `unsafe` code is forbidden by the crate's lints.
-
-## Quality contract
-
-`scripts/check` is the single definition of the gates; `fabrica.json` tells the factory and CI
-how to run it. See [TESTING.md](TESTING.md).
-
-## Decisions
-
-Architecture decisions are recorded in [decisions/](decisions/) as numbered ADRs.
+The extension is built with `cargo rustc --release --lib --crate-type cdylib` because the manifest is fixed.
